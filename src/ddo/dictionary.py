@@ -1,3 +1,4 @@
+import copy
 import sys
 from typing import List, NamedTuple, Optional
 
@@ -20,6 +21,15 @@ class WordDefinition(NamedTuple):
     indent: int = 0
 
 
+class IdiomEntry(NamedTuple):
+    """
+    Represents an idiom and its definitions
+    """
+
+    word: str
+    definitions: List[WordDefinition]
+
+
 class WordEntry(NamedTuple):
     """
     Represents a complete dictionary entry for a word
@@ -32,19 +42,41 @@ class WordEntry(NamedTuple):
     phon: Optional[str] = None
     definitions: List[WordDefinition] = []
     synonyms: List[str] = []
+    idioms: List[IdiomEntry] = []
 
 
 BASE_URL = "https://ws.dsl.dk/ddo/query"
 
 
 def parse_definitions(
-    container, synonyms: List[str], indent: int, word_text: str
+    container,
+    synonyms: List[str],
+    indent: int,
+    word_text: str,
+    idioms: Optional[List[IdiomEntry]] = None,
 ) -> List[WordDefinition]:
     """
     Recursively parse definition spans, handling subdefinitions and collecting synonyms/related terms.
     """
     definitions = []
-    for def_span in container.find_all("span", class_="def", recursive=False):
+    # Find both definitions and idioms
+    for span in container.find_all(["span"], class_=["def", "idiom"], recursive=False):
+        # Handle idioms if we are collecting them
+        if "idiom" in span.get("class", []) and idioms is not None:
+            k_tag = span.find("span", class_="k")
+            idiom_word = k_tag.get_text(strip=True) if k_tag else ""
+            idiom_def_container = span.find("span", class_="def")
+            idiom_definitions = []
+            if idiom_def_container:
+                # Recursively parse definitions for the idiom
+                idiom_definitions = parse_definitions(
+                    idiom_def_container, synonyms, 0, word_text
+                )
+            idioms.append(IdiomEntry(word=idiom_word, definitions=idiom_definitions))
+            continue
+
+        # Otherwise handle as a normal definition
+        def_span = span
         level_tag = def_span.find("span", class_="l")
         level = level_tag.get_text(strip=True) if level_tag else ""
 
@@ -52,25 +84,24 @@ def parse_definitions(
         style = None
         text = ""
         if dtrn_tag:
-            full_text = dtrn_tag.get_text(separator=" ", strip=True)
             style_tag = dtrn_tag.find("span", class_="style")
             if style_tag:
                 style = style_tag.get_text(strip=True)
-                # Remove style from the beginning of the text if present
-                if full_text.startswith(style):
-                    full_text = full_text[len(style) :].strip()
-                else:
-                    full_text = full_text.replace(style, "", 1).strip()
-                text = " ".join(full_text.split())
+                # Create a copy to extract text without style
+                dtrn_for_text = copy.copy(dtrn_tag)
+                for s in dtrn_for_text.find_all("span", class_="style"):
+                    s.decompose()
+                text = dtrn_for_text.get_text(separator=" ", strip=True)
+                text = " ".join(text.split())
             else:
-                text = full_text
+                text = dtrn_tag.get_text(separator=" ", strip=True)
 
         example_tag = def_span.find("span", class_="ex")
         example = example_tag.get_text(strip=True) if example_tag else None
 
         # Collect synonyms/related from onyms within this definition
         onyms_tags = def_span.find_all(
-            "span", class_=lambda x: x and "onyms" in " ".join(x or [])
+            "span", class_=lambda x: x and "onyms" in x
         )
         for onyms in onyms_tags:
             for syn_k in onyms.find_all("span", class_="k"):
@@ -89,7 +120,9 @@ def parse_definitions(
         definitions.append(definition)
 
         # Recurse for subdefinitions
-        sub_definitions = parse_definitions(def_span, synonyms, indent + 1, word_text)
+        sub_definitions = parse_definitions(
+            def_span, synonyms, indent + 1, word_text, idioms
+        )
         definitions.extend(sub_definitions)
 
     return definitions
@@ -132,6 +165,7 @@ def lookup(word: str) -> List[WordEntry]:
         etymology = None
         definitions = []
         synonyms = []
+        idioms = []
 
         if def_container:
             etym_tag = def_container.find("span", class_="etym")
@@ -139,7 +173,9 @@ def lookup(word: str) -> List[WordEntry]:
                 etym_full = etym_tag.get_text(separator=" ", strip=True)
                 etymology = " ".join(etym_full.split())  # Normalize spacing
 
-            definitions = parse_definitions(def_container, synonyms, 0, word_text)
+            definitions = parse_definitions(
+                def_container, synonyms, 0, word_text, idioms
+            )
 
         # Deduplicate synonyms
         synonyms = list(set(synonyms))
@@ -152,6 +188,7 @@ def lookup(word: str) -> List[WordEntry]:
             phon=phon,
             definitions=definitions,
             synonyms=synonyms,
+            idioms=idioms,
         )
         entries.append(entry)
 
@@ -171,64 +208,88 @@ def display(entries: List[WordEntry]) -> None:
 
     console = Console()
 
-    # Display the primary (first) entry in full
-    primary = entries[0]
-    # Word header
-    console.print(
-        Panel(
-            f"[bold cyan]{primary.word}[/] [italic]{primary.part_of_speech}[/italic]",
-            title="Den Danske Ordbog",
-            border_style="blue",
-        )
-    )
+    for i, entry in enumerate(entries):
+        if i > 0:
+            console.print("\n" + "─" * console.width + "\n")
 
-    # Inflections
-    if primary.inflections:
-        console.print(f"[bold]Bøjning:[/] {primary.inflections}")
-
-    # Udtale (pronunciation)
-    if primary.phon is not None:
-        console.print(f"[bold]Udtale:[/] {rich.markup.escape(primary.phon)}")
-    else:
-        console.print("[bold]Udtale:[/] N/A")
-
-    # Etymology
-    if primary.etymology:
-        console.print(f"[bold]Etymologi:[/] {rich.markup.escape(primary.etymology)}")
-
-    # Definitions
-    if primary.definitions:
-        console.print("\n[bold underline]Betydninger:[/]")
-        for definition in primary.definitions:
-            level_part = (
-                f"[green]{definition.level}[/green] " if definition.level else ""
-            )
-            text_part = rich.markup.escape(definition.text)
-            style_part = (
-                f" [italic][{definition.style}][/italic]" if definition.style else ""
-            )
-            full_def = f"{level_part}{text_part}{style_part}".strip()
-            indent_str = "  " * definition.indent
-            console.print(f"{indent_str}{full_def}")
-
-            # Add example if exists
-            if definition.example:
-                ex_indent = "  " * (definition.indent + 1)
-                console.print(
-                    f"{ex_indent}[dim italic]Example: {rich.markup.escape(definition.example)}[/dim italic]"
-                )
-    else:
-        console.print("[italic]No definitions found.[/]")
-
-    # Synonyms
-    if primary.synonyms:
+        # Word header
         console.print(
-            f"\n[bold]Synonymer & Relateret:[/] {', '.join(primary.synonyms)}"
+            Panel(
+                f"[bold cyan]{entry.word}[/] [italic]{entry.part_of_speech}[/italic]",
+                title="Den Danske Ordbog",
+                border_style="blue",
+            )
         )
 
-    # Other matches if any
-    if len(entries) > 1:
-        other_words = [entry.word for entry in entries[1:]]
-        console.print(f"\n[bold]Andre matches:[/] {', '.join(other_words)}")
+        # Inflections
+        if entry.inflections:
+            console.print(f"[bold]Bøjning:[/] {entry.inflections}")
+
+        # Udtale (pronunciation)
+        if entry.phon is not None:
+            console.print(f"[bold]Udtale:[/] {rich.markup.escape(entry.phon)}")
+        else:
+            console.print("[bold]Udtale:[/] N/A")
+
+        # Etymology
+        if entry.etymology:
+            console.print(f"[bold]Etymologi:[/] {rich.markup.escape(entry.etymology)}")
+
+        # Definitions
+        if entry.definitions:
+            console.print("\n[bold underline]Betydninger:[/]")
+            for definition in entry.definitions:
+                level_part = (
+                    f"[green]{definition.level}[/green] " if definition.level else ""
+                )
+                text_part = rich.markup.escape(definition.text)
+                style_part = (
+                    f" [italic]{rich.markup.escape('[' + definition.style + ']')}[/italic]"
+                    if definition.style
+                    else ""
+                )
+                full_def = f"{level_part}{text_part}{style_part}".strip()
+                indent_str = "  " * definition.indent
+                console.print(f"{indent_str}{full_def}")
+
+                # Add example if exists
+                if definition.example:
+                    ex_indent = "  " * (definition.indent + 1)
+                    console.print(
+                        f"{ex_indent}[dim italic]Example: {rich.markup.escape(definition.example)}[/dim italic]"
+                    )
+        else:
+            console.print("[italic]No definitions found.[/]")
+
+        # Idioms
+        if entry.idioms:
+            console.print("\n[bold underline]Idiomer & Talemåder:[/]")
+            for idiom in entry.idioms:
+                console.print(f"[bold magenta]{idiom.word}[/]")
+                for definition in idiom.definitions:
+                    level_part = (
+                        f"[green]{definition.level}[/green] " if definition.level else ""
+                    )
+                    text_part = rich.markup.escape(definition.text)
+                    style_part = (
+                        f" [italic]{rich.markup.escape('[' + definition.style + ']')}[/italic]"
+                        if definition.style
+                        else ""
+                    )
+                    full_def = f"{level_part}{text_part}{style_part}".strip()
+                    indent_str = "  " * (definition.indent + 1)
+                    console.print(f"{indent_str}{full_def}")
+
+                    if definition.example:
+                        ex_indent = "  " * (definition.indent + 2)
+                        console.print(
+                            f"{ex_indent}[dim italic]Example: {rich.markup.escape(definition.example)}[/dim italic]"
+                        )
+
+        # Synonyms
+        if entry.synonyms:
+            console.print(
+                f"\n[bold]Synonymer & Relateret:[/] {', '.join(entry.synonyms)}"
+            )
 
     console.print("\n")
